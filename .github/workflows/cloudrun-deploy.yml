@@ -1,0 +1,472 @@
+# Reusable Cloud Run deploy workflow shared by aecs4u services.
+# Callers own their push, release-tag, and manual triggers.
+#
+# Callers keep only their own triggers and a one-job `uses:` stanza; everything
+# else (auth, build, preflight, migrations, deploy, health check) lives here and
+# is driven by a per-repo manifest, `.cloudrun.yml` by default.
+#
+# Repositories can call this workflow with:
+#   jobs:
+#     deploy:
+#       uses: aecs4u/aecs4u.github.io/.github/workflows/cloudrun-deploy.yml@<ref>
+#       secrets:
+#         GCP_WORKLOAD_IDENTITY_PROVIDER: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+#         GCP_SERVICE_ACCOUNT: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+#         GCP_SA_KEY: ${{ secrets.GCP_SA_KEY }}
+#         NEON_API_KEY: ${{ secrets.NEON_API_KEY }}
+#
+# Manifest (.cloudrun.yml) — all keys except `service` are optional:
+#
+#   service: my-service                 # Cloud Run service name
+#   image: my-service                   # AR image name (default: service)
+#   image_base: region-docker.pkg.dev/project/repo/image  # optional full image path
+#   runtime_service_account: x@y.iam.gserviceaccount.com
+#   public: true                        # --allow-unauthenticated (default true)
+#   resources: {memory: 512Mi, cpu: "1", min_instances: 0, max_instances: 3,
+#               concurrency: 80, timeout: 300, execution_environment: gen2, port: 8080}
+#   cloudsql: project:region:instance
+#   session_affinity: false
+#   docker: {context: ., target: runtime,
+#            token_build_args: false}   # true = also pass GITHUB_TOKEN/GAR_TOKEN as build ARGs (legacy)
+#   pre_build: scripts/ci/pre-build.sh  # runs after GCP auth, before docker build
+#   scheduler: {provision: scripts/ops/apply_cloud_scheduler_jobs.sh}  # optional post-health hook
+#   env:     {ENVIRONMENT: production}  # NON-sensitive values only (linted)
+#   secrets: {DATABASE_URL: MY_DATABASE_URL}   # ENV_NAME: SECRET[:VERSION]
+#   lint:    {allow_env: [SOME_KEY_NAME]}      # escape hatch for the env lint
+#   migrate: {job: my-migrate, command: python, args: [scripts/migrate.py],
+#             env: {}, secrets: {}, timeout: 600}
+#   health: /health                     # default
+#   ready: /ready                       # optional second probe
+#   neon: {project_ids: [my-neon-project-id],   # Neon projects behind this app
+#          enforce_single_database: true}       # one database per project (free plan)
+#   guardrails: {require: false,                # true = fail when the GCP guardrail
+#                budget_project: aecs4u-470800} #   functions are missing/non-compliant
+#
+# GCP guardrails (lighthouse ops/gcp/functions, deployed by gcp-ops-deploy.yml):
+#   deployment-checker reconciles every deploy to the low-cost baseline seconds
+#   after it lands; this workflow verifies it is installed before deploying and
+#   confirms the service ended up compliant afterwards. budget-enforcer's armed
+#   state is reported. Neon (neon-check.yml) is checked as a separate job.
+#
+# Rules enforced by the preflight step (fails the deploy before anything ships):
+#   * sensitive-looking names (SECRET, TOKEN, *_KEY, DSN, DATABASE_URL, ...) may
+#     not be plain env vars — map them under `secrets:` instead;
+#   * every mapped secret must exist and have an ENABLED version;
+#   * the manifest plus supported repository-variable overrides are authoritative:
+#     --set-env-vars / --set-secrets replace whatever is configured on the service.
+#     Legacy service, image, and Cloud Run resource variables remain supported.
+
+name: Cloud Run deploy (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      config:
+        description: Path to the deploy manifest in the caller repository
+        type: string
+        default: .cloudrun.yml
+      ref:
+        description: Git ref/sha to build (default is the triggering ref)
+        type: string
+        default: ""
+      gcp_auth_method:
+        description: Google Cloud authentication method
+        type: string
+        default: wif
+    secrets:
+      GCP_WORKLOAD_IDENTITY_PROVIDER:
+        description: Workload Identity Federation provider resource name
+        required: false
+      GCP_SERVICE_ACCOUNT:
+        description: Service account used with Workload Identity Federation
+        required: false
+      GCP_SA_KEY:
+        description: Service-account JSON key (used when gcp_auth_method is credentials_json)
+        required: false
+      NEON_API_KEY:
+        description: Optional Neon API key for the free-plan check
+        required: false
+
+env:
+  GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID || 'apps-aecs4u' }}
+  GCP_REGION: ${{ vars.GCP_REGION || 'europe-west1' }}
+  AR_REPO: cloud-run-source-deploy
+
+jobs:
+  neon:
+    name: Neon free-plan check
+    uses: aecs4u/aecs4u.github.io/.github/workflows/neon-check.yml@main
+    with:
+      config: ${{ inputs.config || '.cloudrun.yml' }}
+    secrets:
+      NEON_API_KEY: ${{ secrets.NEON_API_KEY }}
+
+  deploy:
+    name: Build, migrate & deploy
+    needs: neon
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: cloudrun-deploy-${{ github.repository }}
+      cancel-in-progress: false
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - name: Authenticate to Google Cloud with Workload Identity Federation
+        if: ${{ inputs.gcp_auth_method == 'wif' }}
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER || secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT || secrets.GCP_SERVICE_ACCOUNT }}
+          token_format: access_token
+
+      - name: Authenticate to Google Cloud with service-account key
+        if: ${{ inputs.gcp_auth_method != 'wif' }}
+        uses: google-github-actions/auth@v3
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - name: Set up gcloud
+        uses: google-github-actions/setup-gcloud@v3
+        with:
+          project_id: ${{ env.GCP_PROJECT_ID }}
+
+      - name: Install yq
+        env:
+          YQ_VERSION: v4.48.1
+        run: |
+          set -euo pipefail
+          curl -fsSL "https://github.com/mikefarah/yq/releases/download/${YQ_VERSION}/yq_linux_amd64" -o "$RUNNER_TEMP/yq"
+          chmod 0755 "$RUNNER_TEMP/yq"
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/yq" --version
+
+      - name: Read manifest and run preflight
+        id: cfg
+        env:
+          CONFIG: ${{ inputs.config || '.cloudrun.yml' }}
+          SERVICE_OVERRIDE: ${{ vars.CLOUD_RUN_SERVICE }}
+          IMAGE_BASE_OVERRIDE: ${{ vars.ARTIFACT_REGISTRY_IMAGE }}
+          MEMORY_OVERRIDE: ${{ vars.CLOUDRUN_MEMORY }}
+          CPU_OVERRIDE: ${{ vars.CLOUDRUN_CPU }}
+          MIN_INSTANCES_OVERRIDE: ${{ vars.CLOUDRUN_MIN_INSTANCES }}
+          MAX_INSTANCES_OVERRIDE: ${{ vars.CLOUDRUN_MAX_INSTANCES }}
+          CONCURRENCY_OVERRIDE: ${{ vars.CLOUDRUN_CONCURRENCY }}
+          TIMEOUT_OVERRIDE: ${{ vars.CLOUDRUN_TIMEOUT }}
+          EXECUTION_ENV_OVERRIDE: ${{ vars.CLOUDRUN_EXECUTION_ENV }}
+          PORT_OVERRIDE: ${{ vars.CLOUDRUN_PORT }}
+        run: |
+          set -euo pipefail
+          [ -f "$CONFIG" ] || { echo "::error::Deploy manifest '$CONFIG' not found"; exit 1; }
+
+          SERVICE=$(yq '.service' "$CONFIG")
+          [ "$SERVICE" != "null" ] && [ -n "$SERVICE" ] || { echo "::error::'service' is required in $CONFIG"; exit 1; }
+          [ -z "$SERVICE_OVERRIDE" ] || SERVICE="$SERVICE_OVERRIDE"
+          IMAGE_NAME=$(yq '.image // .service' "$CONFIG")
+          IMAGE_BASE=$(yq '.image_base // ""' "$CONFIG")
+          if [ -n "$IMAGE_BASE_OVERRIDE" ]; then
+            IMAGE_BASE="$IMAGE_BASE_OVERRIDE"
+          elif [ -z "$IMAGE_BASE" ]; then
+            IMAGE_BASE="${GCP_REGION}-docker.pkg.dev/${GCP_PROJECT_ID}/${AR_REPO}/${IMAGE_NAME}"
+          fi
+
+          value_or() {  # $1 = caller override, $2 = manifest expression
+            if [ -n "$1" ]; then printf '%s' "$1"; else yq "$2" "$CONFIG"; fi
+          }
+          MEMORY=$(value_or "$MEMORY_OVERRIDE" '.resources.memory // "512Mi"')
+          CPU=$(value_or "$CPU_OVERRIDE" '.resources.cpu // "1"')
+          MIN_INSTANCES=$(value_or "$MIN_INSTANCES_OVERRIDE" '.resources.min_instances // 0')
+          MAX_INSTANCES=$(value_or "$MAX_INSTANCES_OVERRIDE" '.resources.max_instances // 3')
+          CONCURRENCY=$(value_or "$CONCURRENCY_OVERRIDE" '.resources.concurrency // 80')
+          TIMEOUT=$(value_or "$TIMEOUT_OVERRIDE" '.resources.timeout // 300')
+          EXECUTION_ENV=$(value_or "$EXECUTION_ENV_OVERRIDE" '.resources.execution_environment // "gen2"')
+          PORT=$(value_or "$PORT_OVERRIDE" '.resources.port // 8080')
+
+          fail=0
+          SENSITIVE='(SECRET|PASSWORD|PASSWD|TOKEN|PRIVATE|CREDENTIAL|API_?KEY|_KEY$|^KEY$|DSN|DATABASE_URL|SALT)'
+
+          # --- 1. sensitive names must not be plain env vars --------------------
+          check_env() {  # $1 = yq path of an env map
+            local k
+            for k in $(yq "($1 // {}) | keys | .[]" "$CONFIG"); do
+              if echo "$k" | grep -Eiq "$SENSITIVE" \
+                 && ! yq '(.lint.allow_env // []) | .[]' "$CONFIG" | grep -qx "$k"; then
+                echo "::error::env var '$k' ($1) looks sensitive: map it under 'secrets:' (Secret Manager) instead"
+                fail=1
+              fi
+            done
+            yq "($1 // {}) | to_entries | .[] | .value" "$CONFIG" | grep -q '~' \
+              && { echo "::error::env values in $1 may not contain '~' (flag delimiter)"; fail=1; } || true
+          }
+          check_env .env
+          check_env .migrate.env
+
+          # --- 2. every mapped secret must exist with an enabled version ---------
+          check_secrets() {  # $1 = yq path of a secrets map
+            # Uses `versions access` (the permission the deploy service account already has
+            # for the GITHUB_TOKEN build secret); the value is discarded, only errors are kept.
+            local entry ref name ver err
+            for entry in $(yq "($1 // {}) | to_entries | .[] | .key + \"=\" + .value" "$CONFIG"); do
+              ref="${entry#*=}"; name="${ref%%:*}"; ver="latest"
+              [[ "$ref" == *:* ]] && ver="${ref#*:}"
+              if ! err=$(gcloud secrets versions access "$ver" --secret="$name" \
+                           --project="$GCP_PROJECT_ID" 2>&1 >/dev/null); then
+                echo "::error::secret '$name' (version $ver, mapped to ${entry%%=*}) is not readable: $(echo "$err" | tr '\n' ' ' | cut -c1-200)"
+                fail=1
+              fi
+            done
+          }
+          check_secrets .secrets
+          check_secrets .migrate.secrets
+
+          [ "$fail" = "0" ] || { echo "::error::Preflight failed — nothing was built or deployed"; exit 1; }
+
+          # --- 3. render flags --------------------------------------------------
+          kv()   { yq "($1 // {}) | to_entries | .[] | .key + \"=\" + (.value | tostring)" "$CONFIG" | paste -sd'~' -; }
+          sec()  {
+            local entry ref
+            while IFS= read -r entry; do
+              [[ -n "$entry" ]] || continue
+              ref="${entry#*=}"
+              [[ "$ref" == *:* ]] || entry="${entry}:latest"
+              printf '%s\n' "$entry"
+            done < <(yq "($1 // {}) | to_entries | .[] | .key + \"=\" + (.value | tostring)" "$CONFIG") | paste -sd, -
+          }
+
+          {
+            echo "service=${SERVICE}"
+            echo "image_base=${IMAGE_BASE}"
+            echo "memory=${MEMORY}"
+            echo "cpu=${CPU}"
+            echo "min_instances=${MIN_INSTANCES}"
+            echo "max_instances=${MAX_INSTANCES}"
+            echo "concurrency=${CONCURRENCY}"
+            echo "timeout=${TIMEOUT}"
+            echo "execution_environment=${EXECUTION_ENV}"
+            echo "port=${PORT}"
+            echo "context=$(yq '.docker.context // "."' "$CONFIG")"
+            echo "target=$(yq '.docker.target // ""' "$CONFIG")"
+            echo "token_build_args=$(yq '.docker.token_build_args // false' "$CONFIG")"
+            echo "pre_build=$(yq '.pre_build // ""' "$CONFIG")"
+            echo "scheduler_provision=$(yq '.scheduler.provision // ""' "$CONFIG")"
+            echo "env_flag=$(kv .env)"
+            echo "secrets_flag=$(sec .secrets)"
+            echo "health=$(yq '.health // "/health"' "$CONFIG")"
+            echo "ready=$(yq '.ready // ""' "$CONFIG")"
+            echo "has_migrate=$([ "$(yq '.migrate' "$CONFIG")" != "null" ] && echo true || echo false)"
+            echo "migrate_job=$(yq '.migrate.job // ""' "$CONFIG")"
+            echo "migrate_env=$(kv .migrate.env)"
+            echo "migrate_secrets=$(sec .migrate.secrets)"
+          } >> "$GITHUB_OUTPUT"
+          echo "Preflight OK for ${SERVICE}"
+
+      - name: Verify cost guardrail functions
+        env:
+          CONFIG: ${{ inputs.config || '.cloudrun.yml' }}
+        run: |
+          set -u
+          REQUIRE=$(yq '.guardrails.require // false' "$CONFIG")
+          BUDGET_PROJECT=$(yq '.guardrails.budget_project // "aecs4u-470800"' "$CONFIG")
+          problems=0
+          note() { if [ "$REQUIRE" = "true" ]; then echo "::error::$1"; problems=1; else echo "::warning::$1"; fi; }
+          describe() { gcloud functions describe "$1" --gen2 --region="$GCP_REGION" --project="$2" "${@:3}" 2>/dev/null; }
+
+          describe deployment-checker "$GCP_PROJECT_ID" --format='value(name)' >/dev/null \
+            || note "deployment-checker is not deployed in $GCP_PROJECT_ID (or not readable): deploys will not be reconciled to the low-cost baseline"
+          if describe budget-enforcer "$BUDGET_PROJECT" --format='value(name)' >/dev/null; then
+            DRY=$(describe budget-enforcer "$BUDGET_PROJECT" --format='value(serviceConfig.environmentVariables.DRY_RUN)')
+            [ "$DRY" = "false" ] || echo "::notice::budget-enforcer in $BUDGET_PROJECT is DISARMED (DRY_RUN=${DRY:-unset})"
+          else
+            note "budget-enforcer is not deployed in $BUDGET_PROJECT (or not readable): no hard budget cap"
+          fi
+          exit $problems
+
+      - name: Pre-build hook
+        if: steps.cfg.outputs.pre_build != ''
+        env:
+          PRE_BUILD: ${{ steps.cfg.outputs.pre_build }}
+        run: bash "$PRE_BUILD"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Create Artifact Registry access token
+        id: registry_token
+        run: |
+          TOKEN=$(gcloud auth print-access-token)
+          echo "::add-mask::${TOKEN}"
+          echo "access_token=${TOKEN}" >> "$GITHUB_OUTPUT"
+
+      - name: Log in to Artifact Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ${{ env.GCP_REGION }}-docker.pkg.dev
+          username: oauth2accesstoken
+          password: ${{ steps.registry_token.outputs.access_token }}
+
+      - name: Fetch build token (GITHUB_TOKEN) from Secret Manager
+        id: build_token
+        env:
+          TOKEN_BUILD_ARGS: ${{ steps.cfg.outputs.token_build_args }}
+          GAR_TOKEN: ${{ steps.registry_token.outputs.access_token }}
+        run: |
+          T=$(gcloud secrets versions access latest --secret=GITHUB_TOKEN --project="$GCP_PROJECT_ID")
+          echo "::add-mask::${T}"
+          echo "github_token=${T}" >> "$GITHUB_OUTPUT"
+          # Legacy Dockerfiles read GITHUB_TOKEN / GAR_TOKEN as ARGs (docker.token_build_args: true).
+          # Prefer a BuildKit secret mount (always provided above) in new Dockerfiles.
+          if [ "$TOKEN_BUILD_ARGS" = "true" ]; then
+            { echo "build_args<<__EOF__"; echo "GITHUB_TOKEN=${T}"; echo "GAR_TOKEN=${GAR_TOKEN}"; echo "__EOF__"; } >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Compute image tag
+        id: tag
+        # From the checked-out commit (workflow_run builds head_sha, not GITHUB_SHA).
+        run: echo "sha_short=$(git rev-parse --short=7 HEAD)" >> "$GITHUB_OUTPUT"
+
+      - name: Build and push image
+        id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: ${{ steps.cfg.outputs.context }}
+          target: ${{ steps.cfg.outputs.target }}
+          push: true
+          build-args: ${{ steps.build_token.outputs.build_args }}
+          secrets: |
+            github_token=${{ steps.build_token.outputs.github_token }}
+          tags: |
+            ${{ steps.cfg.outputs.image_base }}:sha-${{ steps.tag.outputs.sha_short }}
+            ${{ steps.cfg.outputs.image_base }}:latest
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Run migrations (Cloud Run job)
+        if: steps.cfg.outputs.has_migrate == 'true'
+        env:
+          CONFIG: ${{ inputs.config || '.cloudrun.yml' }}
+          SERVICE: ${{ steps.cfg.outputs.service }}
+          IMAGE: ${{ steps.cfg.outputs.image_base }}@${{ steps.build.outputs.digest }}
+          JOB_OVERRIDE: ${{ steps.cfg.outputs.migrate_job }}
+          MIGRATE_ENV: ${{ steps.cfg.outputs.migrate_env }}
+          MIGRATE_SECRETS: ${{ steps.cfg.outputs.migrate_secrets }}
+          MEMORY: ${{ steps.cfg.outputs.memory }}
+          CPU: ${{ steps.cfg.outputs.cpu }}
+        run: |
+          set -euo pipefail
+          JOB="${JOB_OVERRIDE:-${SERVICE%-service}-migrate}"
+          RUNTIME_SA=$(yq '.runtime_service_account // ""' "$CONFIG")
+          CMD=$(yq '.migrate.command // "python"' "$CONFIG")
+          ARGS=$(yq '(.migrate.args // []) | .[]' "$CONFIG" | paste -sd'~' -)
+          args=(run jobs deploy "$JOB"
+            --image="$IMAGE" --region="$GCP_REGION" --project="$GCP_PROJECT_ID"
+            --command="$CMD"
+            --max-retries=0
+            --task-timeout="$(yq '.migrate.timeout // 600' "$CONFIG")"
+            --memory="$MEMORY"
+            --cpu="$CPU")
+          [ -n "$ARGS" ]            && args+=("--args=^~^${ARGS}")
+          [ -n "$RUNTIME_SA" ]      && args+=(--service-account="$RUNTIME_SA")
+          if [ -n "$MIGRATE_ENV" ];     then args+=("--set-env-vars=^~^${MIGRATE_ENV}"); else args+=(--clear-env-vars); fi
+          if [ -n "$MIGRATE_SECRETS" ]; then args+=("--set-secrets=${MIGRATE_SECRETS}"); else args+=(--clear-secrets); fi
+          gcloud "${args[@]}"
+          gcloud run jobs execute "$JOB" --region="$GCP_REGION" --project="$GCP_PROJECT_ID" --wait
+
+      - name: Deploy to Cloud Run
+        id: deploy
+        env:
+          CONFIG: ${{ inputs.config || '.cloudrun.yml' }}
+          SERVICE: ${{ steps.cfg.outputs.service }}
+          IMAGE: ${{ steps.cfg.outputs.image_base }}@${{ steps.build.outputs.digest }}
+          MEMORY: ${{ steps.cfg.outputs.memory }}
+          CPU: ${{ steps.cfg.outputs.cpu }}
+          MIN_INSTANCES: ${{ steps.cfg.outputs.min_instances }}
+          MAX_INSTANCES: ${{ steps.cfg.outputs.max_instances }}
+          CONCURRENCY: ${{ steps.cfg.outputs.concurrency }}
+          TIMEOUT: ${{ steps.cfg.outputs.timeout }}
+          EXECUTION_ENVIRONMENT: ${{ steps.cfg.outputs.execution_environment }}
+          PORT: ${{ steps.cfg.outputs.port }}
+          ENV_FLAG: ${{ steps.cfg.outputs.env_flag }}
+          SECRETS_FLAG: ${{ steps.cfg.outputs.secrets_flag }}
+        run: |
+          set -euo pipefail
+          r() { yq "$1" "$CONFIG"; }
+          args=(run deploy "$SERVICE"
+            --image="$IMAGE" --region="$GCP_REGION" --project="$GCP_PROJECT_ID"
+            --platform=managed --ingress=all
+            --memory="$MEMORY"
+            --cpu="$CPU"
+            --min-instances="$MIN_INSTANCES"
+            --max-instances="$MAX_INSTANCES"
+            --concurrency="$CONCURRENCY"
+            --timeout="$TIMEOUT"
+            --execution-environment="$EXECUTION_ENVIRONMENT"
+            --port="$PORT"
+            --cpu-boost --cpu-throttling)
+          [ "$(r '.public // true')" = "true" ] && args+=(--allow-unauthenticated) || args+=(--no-allow-unauthenticated)
+          [ "$(r '.session_affinity // false')" = "true" ] && args+=(--session-affinity)
+          SA=$(r '.runtime_service_account // ""');  [ -n "$SA" ] && args+=(--service-account="$SA")
+          SQL=$(r '.cloudsql // ""');                [ -n "$SQL" ] && args+=(--add-cloudsql-instances="$SQL")
+          if [ -n "$ENV_FLAG" ];     then args+=("--set-env-vars=^~^${ENV_FLAG}"); else args+=(--clear-env-vars); fi
+          if [ -n "$SECRETS_FLAG" ]; then args+=("--set-secrets=${SECRETS_FLAG}");  else args+=(--clear-secrets); fi
+          gcloud "${args[@]}"
+          URL=$(gcloud run services describe "$SERVICE" --region="$GCP_REGION" --project="$GCP_PROJECT_ID" --format='value(status.url)')
+          echo "url=${URL}" >> "$GITHUB_OUTPUT"
+          echo "Deployed to: ${URL}"
+
+      - name: Health check
+        env:
+          URL: ${{ steps.deploy.outputs.url }}
+          HEALTH: ${{ steps.cfg.outputs.health }}
+          READY: ${{ steps.cfg.outputs.ready }}
+        run: |
+          set -u
+          for i in $(seq 1 10); do
+            H=$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 "${URL}${HEALTH}" || echo 000)
+            R=200; [ -n "$READY" ] && R=$(curl -s -o /dev/null -w '%{http_code}' --max-time 15 "${URL}${READY}" || echo 000)
+            echo "attempt $i: ${HEALTH}=${H} ${READY:+${READY}=${R}}"
+            [ "$H" = "200" ] && [ "$R" = "200" ] && { echo "Healthy"; exit 0; }
+            sleep 8
+          done
+          echo "::error::${URL}${HEALTH} not healthy after 10 attempts"; exit 1
+
+      - name: Verify low-cost baseline
+        env:
+          CONFIG: ${{ inputs.config || '.cloudrun.yml' }}
+          SERVICE: ${{ steps.cfg.outputs.service }}
+        run: |
+          set -u
+          REQUIRE=$(yq '.guardrails.require // false' "$CONFIG")
+          EXEMPT=$(gcloud run services describe "$SERVICE" --region="$GCP_REGION" --project="$GCP_PROJECT_ID" \
+                   --format='value(metadata.labels.lowcost-exempt)')
+          [ "$EXEMPT" = "true" ] && { echo "::notice::$SERVICE is lowcost-exempt"; exit 0; }
+          # deployment-checker remediates asynchronously (seconds): poll briefly.
+          for i in $(seq 1 6); do
+            J=$(gcloud run services describe "$SERVICE" --region="$GCP_REGION" --project="$GCP_PROJECT_ID" --format=json)
+            MIN=$(echo "$J" | jq -r '.spec.template.metadata.annotations["autoscaling.knative.dev/minScale"] // "0"')
+            MAX=$(echo "$J" | jq -r '.spec.template.metadata.annotations["autoscaling.knative.dev/maxScale"] // "0"')
+            THR=$(echo "$J" | jq -r '.spec.template.metadata.annotations["run.googleapis.com/cpu-throttling"] // "true"')
+            if [ "$MIN" = "0" ] && [ "$MAX" -ge 1 ] && [ "$MAX" -le 3 ] && [ "$THR" != "false" ]; then
+              echo "Baseline OK (min=$MIN max=$MAX throttling=$THR)"; exit 0
+            fi
+            echo "attempt $i: min=$MIN max=$MAX throttling=$THR (waiting for deployment-checker)"
+            sleep 10
+          done
+          MSG="$SERVICE is outside the low-cost baseline (min=$MIN max=$MAX cpu-throttling=$THR); set a lowcost-* label if intentional"
+          if [ "$REQUIRE" = "true" ]; then echo "::error::$MSG"; exit 1; else echo "::warning::$MSG"; fi
+
+      - name: Provision Cloud Scheduler jobs
+        if: steps.cfg.outputs.scheduler_provision != ''
+        env:
+          SCHEDULER_PROVISION: ${{ steps.cfg.outputs.scheduler_provision }}
+          SERVICE: ${{ steps.cfg.outputs.service }}
+        run: |
+          set -euo pipefail
+          [ -f "$SCHEDULER_PROVISION" ] || { echo "::error::Scheduler provision script not found: $SCHEDULER_PROVISION"; exit 1; }
+          GCP_PROJECT_ID="$GCP_PROJECT_ID" GCP_REGION="$GCP_REGION" CLOUD_RUN_SERVICE="$SERVICE" bash "$SCHEDULER_PROVISION"

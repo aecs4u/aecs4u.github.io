@@ -1,0 +1,191 @@
+# Reusable Neon free-plan optimisation check.
+#
+# The Neon free plan allocates compute hours and storage PER PROJECT, so the
+# way to get the most out of it is one project per application with exactly
+# ONE database in it (every extra project adds a fresh allocation; extra
+# databases inside a project only share the same allocation and keep the
+# project's compute awake for more than one app). This workflow enforces:
+#
+#   * every branch of a project holds at most one database;
+#   * no compute endpoint is configured to never suspend (suspend_timeout -1),
+#     which burns the monthly compute hours around the clock.
+#
+# Callers (deploy workflow) pass the manifest; the weekly schedule and manual
+# dispatch audit every project visible to the API key.
+#
+# Manifest keys (.cloudrun.yml), all optional:
+#   neon:
+#     project_ids: [cool-name-123456]      # Neon project IDs behind this app
+#     enforce_single_database: true        # default true; false = warn only
+#
+# Secret: NEON_API_KEY (read access). Without it the check is skipped with a
+# warning, so it never blocks repositories that have not been onboarded.
+
+name: Neon free-plan check (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      config:
+        description: Deploy manifest in the caller repository (reads .neon.*)
+        type: string
+        default: ""
+      project_ids:
+        description: Comma-separated Neon project IDs, or "all"; overrides the manifest
+        type: string
+        default: ""
+      enforce:
+        description: Fail on violations (false = warnings only)
+        type: boolean
+        default: true
+      org_id:
+        description: Neon organization ID (needed for organization-owned projects)
+        type: string
+        default: ""
+    secrets:
+      NEON_API_KEY:
+        description: Neon API key with read access to the projects
+        required: false
+  workflow_dispatch:
+    inputs:
+      project_ids:
+        description: Comma-separated Neon project IDs, or "all"
+        type: string
+        default: all
+      enforce:
+        description: Fail on violations
+        type: boolean
+        default: false
+  schedule:
+    - cron: '17 6 * * 1'
+
+permissions:
+  contents: read
+
+jobs:
+  neon:
+    name: Single database per project
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout caller repository
+        if: ${{ inputs.config != '' }}
+        uses: actions/checkout@v7
+
+      - name: Resolve targets
+        id: targets
+        env:
+          CONFIG: ${{ inputs.config }}
+          INPUT_IDS: ${{ inputs.project_ids }}
+          INPUT_ENFORCE: ${{ inputs.enforce }}
+          SCHEDULED: ${{ github.event_name == 'schedule' }}
+        run: |
+          set -euo pipefail
+          ids="$INPUT_IDS"
+          enforce="${INPUT_ENFORCE:-true}"
+          if [ "$SCHEDULED" = "true" ]; then ids="all"; enforce="false"; fi
+          if [ -z "$ids" ] && [ -n "$CONFIG" ] && [ -f "$CONFIG" ]; then
+            ids=$(yq '(.neon.project_ids // []) | join(",")' "$CONFIG")
+            if [ "$(yq '.neon.enforce_single_database // true' "$CONFIG")" = "false" ]; then
+              enforce="false"
+            fi
+          fi
+          [ "$ids" != "null" ] || ids=""
+          echo "ids=${ids}" >> "$GITHUB_OUTPUT"
+          echo "enforce=${enforce}" >> "$GITHUB_OUTPUT"
+          [ -n "$ids" ] || echo "::notice::No Neon projects declared (set neon.project_ids in the manifest); skipping"
+
+      - name: Check Neon projects
+        if: steps.targets.outputs.ids != ''
+        env:
+          NEON_API_KEY: ${{ secrets.NEON_API_KEY }}
+          NEON_ORG_ID: ${{ inputs.org_id || vars.NEON_ORG_ID }}
+          IDS: ${{ steps.targets.outputs.ids }}
+          ENFORCE: ${{ steps.targets.outputs.enforce }}
+        run: |
+          python3 - <<'PYEND'
+          import json, os, sys, urllib.error, urllib.parse, urllib.request
+
+          key = os.environ.get("NEON_API_KEY", "")
+          enforce = os.environ.get("ENFORCE", "true") == "true"
+          if not key:
+              print("::warning::NEON_API_KEY is not available; Neon check skipped")
+              sys.exit(0)
+
+          API = "https://console.neon.tech/api/v2"
+
+          def get(path, **params):
+              qs = ("?" + urllib.parse.urlencode(params)) if params else ""
+              req = urllib.request.Request(
+                  API + path + qs, headers={"Authorization": f"Bearer {key}",
+                                            "Accept": "application/json"})
+              with urllib.request.urlopen(req, timeout=30) as resp:
+                  return json.load(resp)
+
+          def list_all_projects():
+              params = {"limit": 100}
+              if os.environ.get("NEON_ORG_ID"):
+                  params["org_id"] = os.environ["NEON_ORG_ID"]
+              projects, cursor = [], None
+              while True:
+                  if cursor:
+                      params["cursor"] = cursor
+                  body = get("/projects", **params)
+                  projects += body.get("projects", [])
+                  cursor = (body.get("pagination") or {}).get("next")
+                  if not cursor or not body.get("projects"):
+                      return projects
+
+          ids = os.environ["IDS"]
+          try:
+              if ids.strip().lower() == "all":
+                  targets = [(p["id"], p.get("name", p["id"]))
+                             for p in list_all_projects()]
+              else:
+                  targets = []
+                  for pid in [i.strip() for i in ids.split(",") if i.strip()]:
+                      targets.append((pid, get(f"/projects/{pid}")["project"].get("name", pid)))
+          except urllib.error.HTTPError as exc:
+              print(f"::error::Neon API error {exc.code} while listing projects")
+              sys.exit(1)
+
+          violations, rows = [], []
+          for pid, name in targets:
+              try:
+                  branches = get(f"/projects/{pid}/branches").get("branches", [])
+                  endpoints = get(f"/projects/{pid}/endpoints").get("endpoints", [])
+                  for br in branches:
+                      dbs = [d["name"] for d in get(
+                          f"/projects/{pid}/branches/{br['id']}/databases"
+                      ).get("databases", [])]
+                      rows.append((name, br.get("name", br["id"]), len(dbs), ", ".join(dbs)))
+                      if len(dbs) > 1:
+                          violations.append(
+                              f"project '{name}' ({pid}) branch '{br.get('name')}' has "
+                              f"{len(dbs)} databases ({', '.join(dbs)}): split into one "
+                              "Neon project per database to get a separate free-plan "
+                              "compute and storage allocation for each")
+                  for ep in endpoints:
+                      if ep.get("suspend_timeout_seconds") == -1:
+                          violations.append(
+                              f"project '{name}' ({pid}) endpoint {ep['id']} never "
+                              "suspends (suspend_timeout_seconds=-1): it burns the "
+                              "monthly compute hours; use the default scale-to-zero")
+              except urllib.error.HTTPError as exc:
+                  violations.append(f"project '{name}' ({pid}): Neon API error {exc.code}")
+
+          lines = ["## Neon free-plan check", "",
+                   "| Project | Branch | Databases | Names |", "|---|---|---|---|"]
+          lines += [f"| {n} | {b} | {c} | {d} |" for n, b, c, d in rows]
+          lines += [""] + ([f"- ❌ {v}" for v in violations] or ["✅ one database per project, compute scales to zero"])
+          summary = "\n".join(lines)
+          print(summary)
+          if os.environ.get("GITHUB_STEP_SUMMARY"):
+              with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as fh:
+                  fh.write(summary + "\n")
+
+          level = "error" if enforce else "warning"
+          for v in violations:
+              print(f"::{level}::{v}")
+          sys.exit(1 if violations and enforce else 0)
+          PYEND
