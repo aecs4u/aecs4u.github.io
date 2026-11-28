@@ -1,0 +1,121 @@
+name: Reusable Python Unit Tests
+
+on:
+  workflow_call:
+    inputs:
+      python-version:
+        description: Python version used for the checks
+        required: false
+        type: string
+        default: "3.12"
+      install-spec:
+        description: pip-compatible project install specifier, including development extras
+        required: false
+        type: string
+        default: ".[dev]"
+      bandit-config:
+        description: Bandit configuration file
+        required: false
+        type: string
+        default: pyproject.toml
+      bandit-path:
+        description: Source directory scanned by Bandit
+        required: false
+        type: string
+        default: aecs4u_website
+      test-path:
+        description: Pytest path
+        required: false
+        type: string
+        default: tests/
+      coverage-source:
+        description: Python package measured by coverage
+        required: false
+        type: string
+        default: aecs4u_website
+    secrets:
+      GH_PACKAGES_TOKEN:
+        description: Optional token for installing private AECS4U packages
+        required: false
+
+permissions:
+  contents: read
+  pull-requests: write
+  checks: write
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Set up Python ${{ inputs.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ inputs.python-version }}
+
+      - name: Install uv
+        run: pip install uv
+
+      - name: Configure access to private AECS4U packages
+        env:
+          GH_PACKAGES_TOKEN: ${{ secrets.GH_PACKAGES_TOKEN || github.token }}
+        run: |
+          # aecs4u-* deps are git+https from private github.com/aecs4u/ repos.
+          git config --global \
+            url."https://x-access-token:${GH_PACKAGES_TOKEN}@github.com/aecs4u/".insteadOf \
+            "https://github.com/aecs4u/"
+
+      - name: Install project and dev dependencies
+        env:
+          INSTALL_SPEC: ${{ inputs.install-spec }}
+        run: uv pip install --system "$INSTALL_SPEC"
+
+      - name: Lint with ruff
+        run: |
+          ruff check .
+          ruff format --check .
+
+      - name: Security scan with bandit
+        env:
+          BANDIT_CONFIG: ${{ inputs.bandit-config }}
+          BANDIT_PATH: ${{ inputs.bandit-path }}
+        run: bandit -c "$BANDIT_CONFIG" -r "$BANDIT_PATH"
+
+      - name: Run test suite
+        env:
+          TEST_PATH: ${{ inputs.test-path }}
+          COVERAGE_SOURCE: ${{ inputs.coverage-source }}
+        run: |
+          python -m pytest "$TEST_PATH" -v \
+            --cov="$COVERAGE_SOURCE" \
+            --cov-report=term-missing \
+            --cov-report=xml \
+            --cov-report=html
+
+      - name: Upload coverage to Codecov
+        uses: codecov/codecov-action@v4
+        with:
+          file: ./coverage.xml
+          flags: unittests
+          name: codecov-umbrella
+          fail_ci_if_error: false
+        continue-on-error: true
+
+      - name: Upload coverage HTML report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-report
+          path: htmlcov/
+          retention-days: 30
+
+      - name: Comment coverage on PR
+        if: github.event_name == 'pull_request'
+        uses: py-cov-action/python-coverage-comment-action@v3
+        with:
+          GITHUB_TOKEN: ${{ github.token }}
+          MINIMUM_GREEN: 80
+          MINIMUM_ORANGE: 60
+        continue-on-error: true
