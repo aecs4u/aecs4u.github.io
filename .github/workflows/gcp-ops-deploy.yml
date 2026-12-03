@@ -1,0 +1,216 @@
+# Reusable deploy workflow for the GCP cost guardrail Cloud Functions
+# (deployment-checker + budget-enforcer, source: lighthouse ops/gcp/functions).
+#
+# Runs the function unit tests, then deploys each function instance declared
+# in a manifest (default ops/gcp/ops.yml). Callers own the triggers:
+#   jobs:
+#     gcp-ops:
+#       uses: aecs4u/aecs4u.github.io/.github/workflows/gcp-ops-deploy.yml@<ref>
+#       secrets: inherit
+#
+# Manifest (ops/gcp/ops.yml):
+#   source: ops/gcp/functions
+#   region: europe-west1
+#   runtime: python312
+#   tests: tests/test_gcp_ops_functions.py     # optional pytest target
+#   deployment_checker:
+#     env: {ENFORCE: "true"}                   # values must be strings
+#     projects: [apps-aecs4u, aecs4u-470800]   # one trigger per project
+#   budget_enforcer:
+#     instances:
+#       - project: aecs4u-470800
+#         topic: billing-budget-alerts
+#         env: {PROJECTS: "apps-aecs4u,aecs4u-470800"}
+#       - project: apps-aecs4u
+#         topic: billing-budget-alerts
+#         env: {PROJECTS: apps-aecs4u}
+#
+# DRY_RUN is deliberately never set here: a first deploy takes the code default
+# (true, disarmed) and redeploys use --update-env-vars, so the armed/disarmed
+# state of a live instance is never changed by CI. Arm it by hand.
+#
+# The deploy service account needs roles/cloudfunctions.developer,
+# roles/run.admin and roles/iam.serviceAccountUser in every target project.
+
+name: GCP ops functions deploy (reusable)
+
+on:
+  workflow_call:
+    inputs:
+      config:
+        description: Path to the ops manifest in the caller repository
+        type: string
+        default: ops/gcp/ops.yml
+      ref:
+        description: Git ref/sha to deploy (default is the triggering ref)
+        type: string
+        default: ""
+      deploy:
+        description: Deploy after the tests pass (false = tests only)
+        type: boolean
+        default: true
+      gcp_auth_method:
+        description: Google Cloud authentication method
+        type: string
+        default: wif
+    secrets:
+      GCP_WORKLOAD_IDENTITY_PROVIDER:
+        required: false
+      GCP_SERVICE_ACCOUNT:
+        required: false
+      GCP_SA_KEY:
+        required: false
+
+jobs:
+  test:
+    name: Test functions
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Run function unit tests
+        env:
+          CONFIG: ${{ inputs.config }}
+        run: |
+          set -euo pipefail
+          [ -f "$CONFIG" ] || { echo "::error::ops manifest '$CONFIG' not found"; exit 1; }
+          TESTS=$(yq '.tests // ""' "$CONFIG")
+          SRC=$(yq '.source // "ops/gcp/functions"' "$CONFIG")
+          python -m pip install --quiet pytest -r "$SRC/requirements.txt"
+          if [ -n "$TESTS" ]; then
+            python -m pytest "$TESTS" -q -p no:cacheprovider --noconftest
+          else
+            echo "::warning::no tests declared in $CONFIG"
+          fi
+
+  deploy:
+    name: Deploy functions
+    needs: test
+    if: ${{ inputs.deploy }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      id-token: write
+    concurrency:
+      group: gcp-ops-deploy-${{ github.repository }}
+      cancel-in-progress: false
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - name: Authenticate to Google Cloud with Workload Identity Federation
+        if: ${{ inputs.gcp_auth_method == 'wif' }}
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER || secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT || secrets.GCP_SERVICE_ACCOUNT }}
+
+      - name: Authenticate to Google Cloud with service-account key
+        if: ${{ inputs.gcp_auth_method != 'wif' }}
+        uses: google-github-actions/auth@v3
+        with:
+          credentials_json: ${{ secrets.GCP_SA_KEY }}
+
+      - uses: google-github-actions/setup-gcloud@v3
+
+      - name: Deploy deployment-checker (one trigger per project)
+        env:
+          CONFIG: ${{ inputs.config }}
+        run: |
+          set -euo pipefail
+          SRC=$(yq '.source // "ops/gcp/functions"' "$CONFIG")
+          REGION=$(yq '.region // "europe-west1"' "$CONFIG")
+          RUNTIME=$(yq '.runtime // "python312"' "$CONFIG")
+          for PROJECT in $(yq '(.deployment_checker.projects // []) | .[]' "$CONFIG"); do
+            SA="deployment-checker@${PROJECT}.iam.gserviceaccount.com"
+            ENVFILE=$(mktemp)
+            yq '(.deployment_checker.env // {}) | . + {"SELF_PRINCIPAL": "'"$SA"'"}' "$CONFIG" > "$ENVFILE"
+            echo "::group::deployment-checker in ${PROJECT}"
+            gcloud functions deploy deployment-checker \
+              --gen2 --runtime="$RUNTIME" --region="$REGION" --project="$PROJECT" \
+              --source="$SRC" --entry-point=check_deployment \
+              --trigger-location="$REGION" \
+              --trigger-event-filters="type=google.cloud.audit.log.v1.written" \
+              --trigger-event-filters="serviceName=run.googleapis.com" \
+              --trigger-service-account="$SA" --service-account="$SA" \
+              --memory=256Mi --timeout=60s --max-instances=2 \
+              --env-vars-file="$ENVFILE"
+            echo "::endgroup::"
+            rm -f "$ENVFILE"
+          done
+
+      - name: Deploy budget-enforcer instances
+        env:
+          CONFIG: ${{ inputs.config }}
+        run: |
+          set -euo pipefail
+          SRC=$(yq '.source // "ops/gcp/functions"' "$CONFIG")
+          REGION=$(yq '.region // "europe-west1"' "$CONFIG")
+          RUNTIME=$(yq '.runtime // "python312"' "$CONFIG")
+          N=$(yq '(.budget_enforcer.instances // []) | length' "$CONFIG")
+          for i in $(seq 0 $((N - 1))); do
+            PROJECT=$(yq ".budget_enforcer.instances[$i].project" "$CONFIG")
+            TOPIC=$(yq ".budget_enforcer.instances[$i].topic // \"billing-budget-alerts\"" "$CONFIG")
+            SA="budget-enforcer@${PROJECT}.iam.gserviceaccount.com"
+            ENVFILE=$(mktemp)
+            yq ".budget_enforcer.instances[$i].env // {}" "$CONFIG" > "$ENVFILE"
+            # Existing instance: --update-env-vars keeps DRY_RUN as armed by hand.
+            # New instance: DRY_RUN is unset, so the code default (true) applies.
+            if gcloud functions describe budget-enforcer --gen2 --region="$REGION" --project="$PROJECT" >/dev/null 2>&1; then
+              # gcloud has no --update-env-vars-file: expand to key=value pairs
+              PAIRS=$(yq 'to_entries | map(.key + "=" + (.value | tostring)) | join("@@")' "$ENVFILE")
+              ENVFLAG=("--update-env-vars=^@@^${PAIRS}")
+            else
+              ENVFLAG=(--env-vars-file="$ENVFILE")
+            fi
+            echo "::group::budget-enforcer in ${PROJECT}"
+            gcloud functions deploy budget-enforcer \
+              --gen2 --runtime="$RUNTIME" --region="$REGION" --project="$PROJECT" \
+              --source="$SRC" --entry-point=enforce_budget \
+              --trigger-topic="$TOPIC" --service-account="$SA" \
+              --memory=256Mi --timeout=60s --max-instances=1 \
+              "${ENVFLAG[@]}"
+            echo "::endgroup::"
+            rm -f "$ENVFILE"
+          done
+
+      - name: Ensure error alert policy exists
+        env:
+          CONFIG: ${{ inputs.config }}
+        run: |
+          set -euo pipefail
+          POLICY=$(yq '.alert_policy // ""' "$CONFIG")
+          [ -n "$POLICY" ] || { echo "::notice::no alert_policy in $CONFIG; skipping"; exit 0; }
+          NAME=$(jq -r '.displayName' "$POLICY")
+          CHANNELS=$(yq '(.notification_channels // []) | join(",")' "$CONFIG")
+          for PROJECT in $(yq '(.budget_enforcer.instances // []) | .[] | .project' "$CONFIG"); do
+            EXISTING=$(gcloud alpha monitoring policies list --project="$PROJECT" \
+                       --filter="displayName=\"$NAME\"" --format='value(name)')
+            if [ -n "$EXISTING" ]; then
+              echo "alert policy already present in $PROJECT"
+            else
+              gcloud alpha monitoring policies create --project="$PROJECT" \
+                --policy-from-file="$POLICY" ${CHANNELS:+--notification-channels="$CHANNELS"}
+              echo "created alert policy in $PROJECT"
+            fi
+          done
+
+      - name: Report armed state
+        env:
+          CONFIG: ${{ inputs.config }}
+        run: |
+          REGION=$(yq '.region // "europe-west1"' "$CONFIG")
+          for PROJECT in $(yq '(.budget_enforcer.instances // []) | .[] | .project' "$CONFIG"); do
+            DRY=$(gcloud functions describe budget-enforcer --gen2 --region="$REGION" --project="$PROJECT" \
+                  --format='value(serviceConfig.environmentVariables.DRY_RUN)' 2>/dev/null || true)
+            echo "budget-enforcer@${PROJECT}: DRY_RUN=${DRY:-unset (defaults to true)}"
+          done

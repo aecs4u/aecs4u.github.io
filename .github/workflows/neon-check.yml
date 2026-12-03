@@ -10,8 +10,10 @@
 #   * no compute endpoint is configured to never suspend (suspend_timeout -1),
 #     which burns the monthly compute hours around the clock.
 #
-# Callers (deploy workflow) pass the manifest; the weekly schedule and manual
-# dispatch audit every project visible to the API key.
+# Callers (deploy workflow) pass the manifest. Org-wide audits (project_ids:
+# all) belong in a PRIVATE caller that owns the schedule: the report prints
+# project and database names, and logs of public repositories are public, so
+# "all" is refused there and this file has no triggers of its own.
 #
 # Manifest keys (.cloudrun.yml), all optional:
 #   neon:
@@ -46,19 +48,6 @@ on:
       NEON_API_KEY:
         description: Neon API key with read access to the projects
         required: false
-  workflow_dispatch:
-    inputs:
-      project_ids:
-        description: Comma-separated Neon project IDs, or "all"
-        type: string
-        default: all
-      enforce:
-        description: Fail on violations
-        type: boolean
-        default: false
-  schedule:
-    - cron: '17 6 * * 1'
-
 permissions:
   contents: read
 
@@ -79,6 +68,7 @@ jobs:
           INPUT_IDS: ${{ inputs.project_ids }}
           INPUT_ENFORCE: ${{ inputs.enforce }}
           SCHEDULED: ${{ github.event_name == 'schedule' }}
+          VISIBILITY: ${{ github.event.repository.visibility }}
         run: |
           set -euo pipefail
           ids="$INPUT_IDS"
@@ -91,6 +81,10 @@ jobs:
             fi
           fi
           [ "$ids" != "null" ] || ids=""
+          if [ "${ids,,}" = "all" ] && [ "$VISIBILITY" = "public" ]; then
+            echo "::error::org-wide Neon audit refused in a public repository (names would be logged publicly)"
+            exit 1
+          fi
           echo "ids=${ids}" >> "$GITHUB_OUTPUT"
           echo "enforce=${enforce}" >> "$GITHUB_OUTPUT"
           [ -n "$ids" ] || echo "::notice::No Neon projects declared (set neon.project_ids in the manifest); skipping"
