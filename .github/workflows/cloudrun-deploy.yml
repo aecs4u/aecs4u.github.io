@@ -317,7 +317,7 @@ jobs:
           TOKEN_BUILD_ARGS: ${{ steps.cfg.outputs.token_build_args }}
           GAR_TOKEN: ${{ steps.registry_token.outputs.access_token }}
         run: |
-          T=$(gcloud secrets versions access latest --secret=GITHUB_TOKEN --project="$GCP_PROJECT_ID")
+          T=$(gcloud secrets versions access latest --secret=AECS4U_GITHUB_ACTIONS_SECRETS_JSON --project="$GCP_PROJECT_ID" | jq -er .GH_PACKAGES_TOKEN)
           echo "::add-mask::${T}"
           echo "github_token=${T}" >> "$GITHUB_OUTPUT"
           # Legacy Dockerfiles read GITHUB_TOKEN / GAR_TOKEN as ARGs (docker.token_build_args: true).
