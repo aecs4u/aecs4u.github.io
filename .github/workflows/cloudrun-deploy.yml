@@ -15,6 +15,10 @@
 #         GCP_SERVICE_ACCOUNT_KEY: ${{ secrets.GCP_SERVICE_ACCOUNT_KEY || secrets.GCP_SA_KEY }}
 #         NEON_API_KEY: ${{ secrets.NEON_API_KEY }}
 #
+# Nothing is deployed unless CI passed on the exact commit. The caller must grant
+# `actions: read`. By default every non-deploy workflow that ran on the commit must
+# have succeeded (at least one); `ci.required: [CI, ...]` in the manifest names them instead.
+#
 # Manifest (.cloudrun.yml) — all keys except `service` are optional:
 #
 #   service: my-service                 # Cloud Run service name
@@ -28,6 +32,7 @@
 #   session_affinity: false
 #   docker: {context: ., target: runtime,
 #            token_build_args: false}   # true = also pass GITHUB_TOKEN/GAR_TOKEN as build ARGs (legacy)
+#   ci: {required: [CI]}             # workflow names that must pass before a deploy
 #   pre_build: scripts/ci/pre-build.sh  # runs after GCP auth, before docker build
 #   scheduler: {provision: scripts/ops/apply_cloud_scheduler_jobs.sh}  # optional post-health hook
 #   env:     {ENVIRONMENT: production}  # NON-sensitive values only (linted)
@@ -111,9 +116,70 @@ jobs:
     secrets:
       NEON_API_KEY: ${{ secrets.NEON_API_KEY }}
 
+  ci-gate:
+    name: CI must have passed
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    # No permissions block: it uses the caller's, which must include `actions: read`.
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+
+      - name: Require passing CI on the commit being deployed
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SELF_REF: ${{ github.workflow_ref }}
+          CONFIG: ${{ inputs.config || '.cloudrun.yml' }}
+        run: |
+          set -euo pipefail
+          SHA=${SHA:-$(git rev-parse HEAD)}
+          SELF=${SELF_REF#"$GITHUB_REPOSITORY/"}; SELF=${SELF%@*}
+          REQUIRED=""
+          [ -f "$CONFIG" ] && REQUIRED=$(yq -r '.ci.required // [] | .[]' "$CONFIG")
+          echo "Commit $SHA"
+          start=$(date +%s)
+          while :; do
+            if ! runs=$(gh api --paginate "repos/$GITHUB_REPOSITORY/actions/runs?head_sha=$SHA&per_page=100" --jq '.workflow_runs[]' | jq -s .); then
+              echo "::error::Cannot read the CI results. Add 'actions: read' to the permissions of the workflow that calls this one."
+              exit 1
+            fi
+            # Latest run of each CI workflow on this commit; deploy workflows are not CI.
+            latest=$(jq --arg self "$SELF" '[.[]
+                | select(.event == "push" or .event == "pull_request" or .event == "merge_group" or .event == "workflow_dispatch")
+                | select(.path != $self and (.path | test("deploy"; "i") | not))]
+              | group_by(.path) | map(max_by(.created_at))' <<<"$runs")
+            if [ -n "$REQUIRED" ]; then
+              latest=$(jq --arg req "$REQUIRED" '($req | split("\n")) as $r | map(select(.name as $n | $r | index($n)))' <<<"$latest")
+              missing=$(jq -r --arg req "$REQUIRED" '[.[].name] as $have | $req | split("\n") | map(select(. as $n | $have | index($n) | not)) | join(", ")' <<<"$latest")
+            else
+              missing=$([ "$(jq length <<<"$latest")" = 0 ] && echo "any CI workflow" || true)
+            fi
+            failed=$(jq -r '[.[] | select(.status == "completed" and (.conclusion | IN("success","skipped","neutral") | not)) | "\(.name): \(.conclusion) \(.html_url)"] | join("\n")' <<<"$latest")
+            pending=$(jq -r '[.[] | select(.status != "completed") | .name] | join(", ")' <<<"$latest")
+            waited=$(( $(date +%s) - start ))
+            if [ -n "$failed" ]; then
+              echo "::error::CI failed on this commit, so it is not deployed."; echo "$failed"; exit 1
+            fi
+            if [ -z "$missing" ] && [ -z "$pending" ]; then
+              if [ "$(jq '[.[] | select(.conclusion == "success")] | length' <<<"$latest")" = 0 ]; then
+                echo "::error::No CI workflow succeeded on this commit (all were skipped)."; exit 1
+              fi
+              jq -r '.[] | "  \(.conclusion)  \(.name)"' <<<"$latest"; echo "CI passed."; exit 0
+            fi
+            if [ -n "$missing" ] && [ -z "$pending" ] && [ "$waited" -ge "${APPEAR_TIMEOUT:-300}" ]; then
+              echo "::error::No CI result for this commit: missing $missing. Run CI on it first."; exit 1
+            fi
+            if [ "$waited" -ge "${WAIT_TIMEOUT:-2400}" ]; then
+              echo "::error::Gave up waiting for CI: ${pending:-$missing}"; exit 1
+            fi
+            echo "Waiting for: ${pending:-$missing}"; sleep "${POLL:-30}"
+          done
+
   deploy:
     name: Build, migrate & deploy
-    needs: neon
+    needs: [neon, ci-gate]
     runs-on: ubuntu-latest
     timeout-minutes: 40
     outputs:
