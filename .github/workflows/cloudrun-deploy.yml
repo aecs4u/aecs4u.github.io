@@ -304,9 +304,47 @@ jobs:
           check_secrets .secrets
           check_secrets .migrate.secrets
 
+          # --- 3. no deprecated single-value secrets -----------------------------
+          # Every secret comes from a JSON bundle (name ends _SECRETS_JSON). No bypass.
+          deprecated() {
+            echo "::error::deprecated single-value secret: $1. Read it from a *_SECRETS_JSON bundle instead."
+            fail=1
+          }
+          maps=".secrets .migrate.secrets"
+          # The scheduler job is deployed only when one of these switches is on.
+          if [ "$(yq '(.scheduler.enabled // false) or (.scheduler.deploy_job_for_verification // false)' "$CONFIG")" = "true" ]; then
+            maps="$maps .scheduler.job_secrets"
+          fi
+          for map in $maps; do
+            for ref in $(yq "($map // {}) | to_entries | .[] | .value" "$CONFIG"); do
+              name="${ref%%:*}"
+              [[ "$name" == *_SECRETS_JSON ]] || deprecated "$name (manifest $map)"
+            done
+          done
+          # The repository's own workflows: old token secrets, and gcloud commands naming
+          # a secret literally (variables such as "$name" are not matched).
+          if [ -d .github ]; then
+            hits=$(grep -rnE 'secrets\.(GH_PACKAGES_TOKEN|AECS4U_REPO_TOKEN)|--secret[= ]|--(set|update)-secrets[= ]' \
+                     .github --include='*.yml' --include='*.yaml' --include='*.sh' || true)
+            while IFS= read -r hit; do
+              [[ -n "$hit" ]] || continue
+              where="${hit%%:*}"; rest="${hit#*:}"; line="${rest%%:*}"; text="${rest#*:}"
+              [[ "$text" =~ ^[[:space:]]*# ]] && continue
+              for name in $(grep -oE 'secrets\.(GH_PACKAGES_TOKEN|AECS4U_REPO_TOKEN)' <<<"$text" || true); do
+                deprecated "$name ($where:$line)"
+              done
+              names=$({ grep -oE -- "--secret[= ]+[\"']?[A-Z][A-Z0-9_-]+" <<<"$text" | grep -oE '[A-Z][A-Z0-9_-]+$'
+                        grep -oE -- "--(set|update)-secrets[= ]+[\"']?[^\"' ]+" <<<"$text" | grep -oE '=[A-Z][A-Z0-9_-]+:' | tr -d '=:'
+                      } || true)
+              for name in $names; do
+                [[ "$name" == *_SECRETS_JSON ]] || deprecated "$name ($where:$line)"
+              done
+            done <<<"$hits"
+          fi
+
           [ "$fail" = "0" ] || { echo "::error::Preflight failed — nothing was built or deployed"; exit 1; }
 
-          # --- 3. render flags --------------------------------------------------
+          # --- 4. render flags --------------------------------------------------
           kv()   { yq "($1 // {}) | to_entries | .[] | .key + \"=\" + (.value | tostring)" "$CONFIG" | paste -sd'~' -; }
           sec()  {
             local entry ref
