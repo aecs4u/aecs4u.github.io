@@ -58,7 +58,9 @@ on:
         required: false
       GCP_SERVICE_ACCOUNT:
         required: false
-      GCP_SA_KEY:
+      GCP_SERVICE_ACCOUNT_KEY:
+        required: false
+      GCP_SA_KEY:  # deprecated name, still accepted
         required: false
 
 jobs:
@@ -118,7 +120,7 @@ jobs:
         if: ${{ inputs.gcp_auth_method != 'wif' }}
         uses: google-github-actions/auth@v3
         with:
-          credentials_json: ${{ secrets.GCP_SA_KEY }}
+          credentials_json: ${{ secrets.GCP_SERVICE_ACCOUNT_KEY || secrets.GCP_SA_KEY }}
 
       - uses: google-github-actions/setup-gcloud@v3
 
