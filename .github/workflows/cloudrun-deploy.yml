@@ -271,17 +271,22 @@ jobs:
           SENSITIVE='(SECRET|PASSWORD|PASSWD|TOKEN|PRIVATE|CREDENTIAL|API_?KEY|_KEY$|^KEY$|DSN|DATABASE_URL|SALT)'
 
           # --- 1. sensitive names must not be plain env vars --------------------
+          # Read yq's output in full before matching. Piping it into `grep -q` under
+          # pipefail fails at random: grep exits on the first match and yq gets SIGPIPE.
           check_env() {  # $1 = yq path of an env map
-            local k
+            local k allowed values
+            allowed=$(yq '(.lint.allow_env // []) | .[]' "$CONFIG")
             for k in $(yq "($1 // {}) | keys | .[]" "$CONFIG"); do
-              if echo "$k" | grep -Eiq "$SENSITIVE" \
-                 && ! yq '(.lint.allow_env // []) | .[]' "$CONFIG" | grep -qx "$k"; then
+              if grep -Eiq "$SENSITIVE" <<<"$k" && ! grep -qx "$k" <<<"$allowed"; then
                 echo "::error::env var '$k' ($1) looks sensitive: map it under 'secrets:' (Secret Manager) instead"
                 fail=1
               fi
             done
-            yq "($1 // {}) | to_entries | .[] | .value" "$CONFIG" | grep -q '~' \
-              && { echo "::error::env values in $1 may not contain '~' (flag delimiter)"; fail=1; } || true
+            values=$(yq "($1 // {}) | to_entries | .[] | .value" "$CONFIG")
+            if [[ "$values" == *'~'* ]]; then
+              echo "::error::env values in $1 may not contain '~' (flag delimiter)"
+              fail=1
+            fi
           }
           check_env .env
           check_env .migrate.env
