@@ -42,11 +42,34 @@ permissions:
   contents: read
   pull-requests: write
   checks: write
+  id-token: write
 
 jobs:
   test:
     runs-on: ubuntu-latest
     steps:
+      - name: Sign in to Google Cloud
+        id: gcp
+        uses: google-github-actions/auth@v2
+        with:
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
+          token_format: access_token
+          create_credentials_file: false
+          export_environment_variables: false
+
+      - name: Read the package token from the secrets bundle
+        shell: bash
+        working-directory: ${{ github.workspace }}
+        env:
+          ACCESS_TOKEN: ${{ steps.gcp.outputs.access_token }}
+        run: |
+          token=$(curl -sSf -H "Authorization: Bearer $ACCESS_TOKEN" \
+            https://secretmanager.googleapis.com/v1/projects/apps-aecs4u/secrets/AECS4U_GITHUB_ACTIONS_SECRETS_JSON/versions/latest:access |
+            jq -er .payload.data | base64 -d | jq -er .GH_PACKAGES_TOKEN)
+          echo "::add-mask::$token"
+          echo "GH_PACKAGES_TOKEN=$token" >> "$GITHUB_ENV"
+
       - name: Checkout code
         uses: actions/checkout@v4
 
@@ -60,7 +83,7 @@ jobs:
 
       - name: Configure access to private AECS4U packages
         env:
-          GH_PACKAGES_TOKEN: ${{ secrets.GH_PACKAGES_TOKEN || github.token }}
+          GH_PACKAGES_TOKEN: ${{ env.GH_PACKAGES_TOKEN || github.token }}
         run: |
           # aecs4u-* deps are git+https from private github.com/aecs4u/ repos.
           git config --global \
