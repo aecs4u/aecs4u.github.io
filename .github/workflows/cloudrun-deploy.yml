@@ -35,6 +35,9 @@
 #   lint:    {allow_env: [SOME_KEY_NAME]}      # escape hatch for the env lint
 #   migrate: {job: my-migrate, command: python, args: [scripts/migrate.py],
 #             env: {}, secrets: {}, timeout: 600}
+#   storage: {bucket: b, prefix: app, profiles_dir: private, mount_path: /app/data,
+#             volume_name: data, uid: 1000, gid: 1000, file_mode: "0600", dir_mode: "0700"}
+#   rollout: {tag: verify}              # deploy without traffic, check the tagged URL, then promote
 #   health: /health                     # default
 #   ready: /ready                       # optional second probe
 #   neon: {project_ids: [my-neon-project-id],   # Neon projects behind this app
@@ -86,6 +89,10 @@ on:
       NEON_API_KEY:
         description: Optional Neon API key for the free-plan check
         required: false
+    outputs:
+      url:
+        description: URL of the deployed service
+        value: ${{ jobs.deploy.outputs.url }}
 
 env:
   GCP_PROJECT_ID: ${{ vars.GCP_PROJECT_ID || 'apps-aecs4u' }}
@@ -106,6 +113,8 @@ jobs:
     needs: neon
     runs-on: ubuntu-latest
     timeout-minutes: 40
+    outputs:
+      url: ${{ steps.deploy.outputs.url }}
     permissions:
       contents: read
       id-token: write
@@ -341,6 +350,8 @@ jobs:
           build-args: ${{ steps.build_token.outputs.build_args }}
           secrets: |
             github_token=${{ steps.build_token.outputs.github_token }}
+            gh_token=${{ steps.build_token.outputs.github_token }}
+            gar_token=${{ steps.registry_token.outputs.access_token }}
           tags: |
             ${{ steps.cfg.outputs.image_base }}:sha-${{ steps.tag.outputs.sha_short }}
             ${{ steps.cfg.outputs.image_base }}:latest
@@ -415,14 +426,37 @@ jobs:
           SQL=$(r '.cloudsql // ""');                [ -n "$SQL" ] && args+=(--add-cloudsql-instances="$SQL")
           if [ -n "$ENV_FLAG" ];     then args+=("--set-env-vars=^~^${ENV_FLAG}"); else args+=(--clear-env-vars); fi
           if [ -n "$SECRETS_FLAG" ]; then args+=("--set-secrets=${SECRETS_FLAG}");  else args+=(--clear-secrets); fi
+          BUCKET=$(r '.storage.bucket // ""')
+          if [ -n "$BUCKET" ]; then
+            VOLUME=$(r '.storage.volume_name // "data"')
+            ONLY="$(r '.storage.prefix')/$(r '.storage.profiles_dir')"
+            OPTS="only-dir=${ONLY};uid=$(r '.storage.uid // 1000');gid=$(r '.storage.gid // 1000')"
+            OPTS="${OPTS};file-mode=$(r '.storage.file_mode // "0600"');dir-mode=$(r '.storage.dir_mode // "0700"')"
+            args+=("--add-volume=name=${VOLUME},type=cloud-storage,bucket=${BUCKET},mount-options=${OPTS}"
+                   "--add-volume-mount=volume=${VOLUME},mount-path=$(r '.storage.mount_path')")
+          fi
+          # With rollout.tag, an existing service gets the revision without traffic first.
+          TAG=$(r '.rollout.tag // ""')
+          if [ -n "$TAG" ] && gcloud run services describe "$SERVICE" --region="$GCP_REGION" \
+               --project="$GCP_PROJECT_ID" >/dev/null 2>&1; then
+            args+=(--no-traffic --tag="$TAG")
+          else
+            TAG=""
+          fi
           gcloud "${args[@]}"
-          URL=$(gcloud run services describe "$SERVICE" --region="$GCP_REGION" --project="$GCP_PROJECT_ID" --format='value(status.url)')
-          echo "url=${URL}" >> "$GITHUB_OUTPUT"
-          echo "Deployed to: ${URL}"
+          J=$(gcloud run services describe "$SERVICE" --region="$GCP_REGION" --project="$GCP_PROJECT_ID" --format=json)
+          URL=$(echo "$J" | jq -r .status.url)
+          CHECK_URL="$URL"; REVISION=""
+          if [ -n "$TAG" ]; then
+            CHECK_URL=$(echo "$J" | jq -er --arg t "$TAG" '.status.traffic[] | select(.tag == $t) | .url')
+            REVISION=$(echo "$J" | jq -er --arg t "$TAG" '.status.traffic[] | select(.tag == $t) | .revisionName')
+          fi
+          { echo "url=${URL}"; echo "check_url=${CHECK_URL}"; echo "revision=${REVISION}"; } >> "$GITHUB_OUTPUT"
+          echo "Deployed to: ${CHECK_URL}"
 
       - name: Health check
         env:
-          URL: ${{ steps.deploy.outputs.url }}
+          URL: ${{ steps.deploy.outputs.check_url }}
           HEALTH: ${{ steps.cfg.outputs.health }}
           READY: ${{ steps.cfg.outputs.ready }}
         run: |
@@ -435,6 +469,15 @@ jobs:
             sleep 8
           done
           echo "::error::${URL}${HEALTH} not healthy after 10 attempts"; exit 1
+
+      - name: Route traffic to the verified revision
+        if: steps.deploy.outputs.revision != ''
+        env:
+          SERVICE: ${{ steps.cfg.outputs.service }}
+          REVISION: ${{ steps.deploy.outputs.revision }}
+        run: |
+          gcloud run services update-traffic "$SERVICE" --region="$GCP_REGION" --project="$GCP_PROJECT_ID" \
+            --to-revisions="$REVISION=100" --quiet
 
       - name: Verify low-cost baseline
         env:
